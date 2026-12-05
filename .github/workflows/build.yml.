@@ -1,0 +1,407 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - name: Write project files
+        run: |
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'SFEOF'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": inputs.properties.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          SFEOF
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'SFEOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          SFEOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'SFEOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.3
+          loader_version=0.18.1
+          fabric_version=0.140.0+1.21.11
+
+          mod_version=0.2.0
+          maven_group=com.serverfish
+          archives_base_name=serverfish
+          SFEOF
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'SFEOF'
+          {
+            "schemaVersion": 1,
+            "id": "serverfish",
+            "version": "${version}",
+            "name": "ServerFish",
+            "description": "Auto-fishing helper for servers with a fishing minigame (bar shown in the action bar).",
+            "authors": ["you"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.serverfish.ServerFishClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.1",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          SFEOF
+          mkdir -p $(dirname src/main/java/com/serverfish/Config.java)
+          cat > src/main/java/com/serverfish/Config.java <<'SFEOF'
+          package com.serverfish;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          /** Settings, saved to config/serverfish.json. Edit the file, then run /sfish reload. */
+          public class Config {
+              // ---- minigame (the bar in the action bar) ----
+              /** Matches the action-bar line of the minigame, e.g. "25% | BAHAYA | 14.8s | Belut". Group 1 = percent. */
+              public String barRegex = "(\\d{1,3})%\\s*\\|";
+              /** Hold left click (breaks the block you look at: the trick that fills the bar faster). */
+              public boolean holdAttack = true;
+              /** Right click every N ticks during the minigame (0 = never). 20 ticks = 1 second. */
+              public int rightClickEveryTicks = 3;
+              /** Minigame is over this many ticks after the last bar line arrived. */
+              public int endGraceTicks = 25;
+              /** Safety: turn the mod off if one minigame lasts longer than this. */
+              public int maxMinigameTicks = 900;
+
+              // ---- bite detection ----
+              /** Bite = the server/game plays the bobber splash sound near your bobber. */
+              public boolean useSoundDetection = true;
+              /** Bite = the bobber is pulled down fast (backup when the server sends no splash sound). */
+              public boolean useVelocityDetection = true;
+              /** A splash only counts if it is within this many blocks of your bobber. */
+              public double splashRadius = 6.0;
+              public double biteVelocityY = -0.04;
+              /** Ticks to ignore bites right after casting. */
+              public int ignoreBiteAfterCastTicks = 30;
+
+              // ---- timing ----
+              /** Extra ticks to wait before reeling after a bite. */
+              public int catchDelayTicks = 0;
+              public boolean autoHookOnBite = true;
+              public boolean autoRecast = true;
+              public int recastDelayTicks = 30;
+              /** Random extra 0..N ticks added to every reel and recast (0 = no randomness). */
+              public int jitterMaxTicks = 5;
+
+              // ---- safety ----
+              /** Turn the mod off when the rod has this many uses left (0 = never). */
+              public int protectAt = 5;
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+              public static Config load() {
+                  Path file = FabricLoader.getInstance().getConfigDir().resolve("serverfish.json");
+                  try {
+                      if (Files.exists(file)) {
+                          Config c = GSON.fromJson(Files.readString(file), Config.class);
+                          if (c != null) return c;
+                      }
+                      Config c = new Config();
+                      Files.writeString(file, GSON.toJson(c));
+                      return c;
+                  } catch (Exception e) {
+                      ServerFishClient.LOG.warn("Could not read config, using defaults", e);
+                      return new Config();
+                  }
+              }
+          }
+          SFEOF
+          mkdir -p $(dirname src/main/java/com/serverfish/ServerFishClient.java)
+          cat > src/main/java/com/serverfish/ServerFishClient.java <<'SFEOF'
+          package com.serverfish;
+
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.sound.SoundInstance;
+          import net.minecraft.entity.projectile.FishingBobberEntity;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Hand;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          import java.util.Random;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /**
+           * ServerFish: auto-fishing for servers whose fishing is a minigame.
+           * Ideas taken from ordinary autofish mods: splash-sound bite detection, break protection,
+           * random delays. New part: it keeps clicking while the server's minigame bar is shown.
+           */
+          public class ServerFishClient implements ClientModInitializer {
+              public static final Logger LOG = LoggerFactory.getLogger("serverfish");
+              private static final String SPLASH = "minecraft:entity.fishing_bobber.splash";
+
+              private final Random rnd = new Random();
+              private Config cfg;
+              private Pattern barPattern;
+
+              private boolean enabled = false;
+              private int tick = 0;
+              private boolean soundRegistered = false;
+
+              // minigame state
+              private int lastBarTick = -100000;
+              private boolean inGame = false;
+              private int gameStart = 0;
+              private boolean holdingAttack = false;
+
+              // casting / bite state
+              private int cooldownUntil = 0;
+              private boolean hadHook = false;
+              private int hookSpawnTick = 0;
+              private volatile boolean splashHeard = false;
+              private int reelAt = -1;
+
+              @Override
+              public void onInitializeClient() {
+                  reload();
+                  ClientReceiveMessageEvents.GAME.register(this::onGameMessage);
+                  ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+                  ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> resetState());
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                      dispatcher.register(ClientCommandManager.literal("sfish")
+                          .executes(ctx -> { setEnabled(ctx.getSource(), !enabled); return 1; })
+                          .then(ClientCommandManager.argument("action", StringArgumentType.word())
+                              .executes(ctx -> {
+                                  String a = StringArgumentType.getString(ctx, "action");
+                                  FabricClientCommandSource s = ctx.getSource();
+                                  switch (a) {
+                                      case "on" -> setEnabled(s, true);
+                                      case "off" -> setEnabled(s, false);
+                                      case "reload" -> { reload(); s.sendFeedback(Text.literal("[ServerFish] config reloaded")); }
+                                      default -> s.sendFeedback(Text.literal("[ServerFish] /sfish [on|off|reload]"));
+                                  }
+                                  return 1;
+                              }))));
+              }
+
+              private void reload() {
+                  cfg = Config.load();
+                  barPattern = Pattern.compile(cfg.barRegex);
+              }
+
+              private void setEnabled(FabricClientCommandSource src, boolean on) {
+                  enabled = on;
+                  resetState();
+                  releaseAttack(MinecraftClient.getInstance());
+                  src.sendFeedback(Text.literal("[ServerFish] " + (on ? "ON" : "OFF")));
+              }
+
+              private void resetState() {
+                  inGame = false;
+                  lastBarTick = -100000;
+                  cooldownUntil = tick + 20;
+                  hadHook = false;
+                  splashHeard = false;
+                  reelAt = -1;
+              }
+
+              private int jitter() {
+                  return cfg.jitterMaxTicks > 0 ? rnd.nextInt(cfg.jitterMaxTicks + 1) : 0;
+              }
+
+              /** Every sound the client plays; we only care about the bobber splash near our own bobber. */
+              private void onSound(SoundInstance sound, Object soundSet, float range) {
+                  if (!enabled || !cfg.useSoundDetection || sound == null) return;
+                  if (!SPLASH.equals(sound.getId().toString())) return;
+                  MinecraftClient c = MinecraftClient.getInstance();
+                  if (c.player == null) return;
+                  FishingBobberEntity hook = c.player.fishHook;
+                  if (hook == null) return;
+                  double dx = sound.getX() - hook.getX();
+                  double dz = sound.getZ() - hook.getZ();
+                  if (dx * dx + dz * dz <= cfg.splashRadius * cfg.splashRadius) {
+                      splashHeard = true;
+                  }
+              }
+
+              /** Called for every system/action-bar message from the server. */
+              private void onGameMessage(Text message, boolean overlay) {
+                  if (!enabled || !overlay) return;
+                  Matcher m = barPattern.matcher(message.getString());
+                  if (m.find()) {
+                      lastBarTick = tick;
+                      try {
+                          if (Integer.parseInt(m.group(1)) >= 100) {
+                              lastBarTick = -100000; // bar full: minigame finished
+                          }
+                      } catch (NumberFormatException ignored) { }
+                  }
+              }
+
+              private void onTick(MinecraftClient client) {
+                  tick++;
+                  if (!soundRegistered && client.getSoundManager() != null) {
+                      client.getSoundManager().registerListener((sound, set, range) -> onSound(sound, set, range));
+                      soundRegistered = true;
+                  }
+                  if (!enabled) return;
+                  if (client.player == null || client.world == null || client.interactionManager == null) {
+                      releaseAttack(client);
+                      return;
+                  }
+
+                  boolean barActive = tick - lastBarTick <= cfg.endGraceTicks;
+
+                  if (barActive) {
+                      splashHeard = false;
+                      reelAt = -1;
+                      if (!inGame) { inGame = true; gameStart = tick; }
+                      if (client.currentScreen != null) { releaseAttack(client); return; }
+                      if (tick - gameStart > cfg.maxMinigameTicks) {
+                          enabled = false;
+                          releaseAttack(client);
+                          client.player.sendMessage(Text.literal("[ServerFish] minigame too long, turned OFF"), true);
+                          return;
+                      }
+                      if (cfg.holdAttack) {
+                          client.options.attackKey.setPressed(true);
+                          holdingAttack = true;
+                      }
+                      if (cfg.rightClickEveryTicks > 0 && (tick - gameStart) % cfg.rightClickEveryTicks == 0) {
+                          use(client);
+                      }
+                      return;
+                  }
+
+                  // bar not active
+                  if (inGame) {
+                      inGame = false;
+                      cooldownUntil = tick + cfg.recastDelayTicks + jitter();
+                  }
+                  releaseAttack(client);
+
+                  if (client.currentScreen != null) return;
+                  ItemStack rod = client.player.getMainHandStack();
+                  if (!rod.isOf(Items.FISHING_ROD)) return;
+
+                  // break protection
+                  if (cfg.protectAt > 0 && rod.isDamageable()
+                      && rod.getMaxDamage() - rod.getDamage() <= cfg.protectAt) {
+                      enabled = false;
+                      client.player.sendMessage(Text.literal("[ServerFish] rod almost broken, turned OFF"), true);
+                      return;
+                  }
+
+                  FishingBobberEntity hook = client.player.fishHook;
+                  if (hook != null && !hadHook) {
+                      hookSpawnTick = tick;
+                      splashHeard = false;
+                  }
+                  hadHook = hook != null;
+
+                  if (hook != null) {
+                      if (!cfg.autoHookOnBite) return;
+                      boolean settled = tick - hookSpawnTick > cfg.ignoreBiteAfterCastTicks;
+                      boolean bite = settled && (
+                          (cfg.useSoundDetection && splashHeard)
+                          || (cfg.useVelocityDetection && hook.getVelocity().y < cfg.biteVelocityY));
+                      if (bite && reelAt < 0) {
+                          reelAt = tick + cfg.catchDelayTicks + jitter();
+                      }
+                      if (reelAt >= 0 && tick >= reelAt) {
+                          use(client);
+                          reelAt = -1;
+                          splashHeard = false;
+                          cooldownUntil = tick + cfg.recastDelayTicks + jitter();
+                      }
+                  } else {
+                      reelAt = -1;
+                      if (cfg.autoRecast && tick >= cooldownUntil) {
+                          use(client);
+                          cooldownUntil = tick + 40 + jitter();
+                      }
+                  }
+              }
+
+              private void use(MinecraftClient client) {
+                  client.interactionManager.interactItem(client.player, Hand.MAIN_HAND);
+              }
+
+              private void releaseAttack(MinecraftClient client) {
+                  if (holdingAttack && client != null) {
+                      client.options.attackKey.setPressed(false);
+                  }
+                  holdingAttack = false;
+              }
+          }
+          SFEOF
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: serverfish-jar
+          path: build/libs/serverfish-*.jar
